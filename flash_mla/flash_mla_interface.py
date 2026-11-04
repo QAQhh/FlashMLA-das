@@ -13,6 +13,11 @@ except Exception:
 
 import flash_mla.cuda as flash_mla_cuda
 
+try:
+    from . import _validated_prefill
+except ImportError:
+    _validated_prefill = None
+
 @dataclasses.dataclass
 class FlashMLASchedMeta:
     """
@@ -489,6 +494,25 @@ def flash_mla_sparse_fwd(
         and kv.shape[0] > indices.shape[-1]
     ):
         indices = _safe_sort_sparse_indices_inplace(indices, kv.shape[0])
+    if (
+        _validated_prefill is not None
+        and is_gfx936
+        and attn_sink is None
+        and d_v == 512
+        and q.dtype == kv.dtype == torch.bfloat16
+        and q.ndim == kv.ndim == indices.ndim == 3
+        and q.shape[0] >= 256
+        and q.shape[1:] == (128, 576)
+        and kv.shape[1:] == (1, 576)
+        and indices.shape == (q.shape[0], 1, 2048)
+        and topk_length is not None
+        and topk_length.ndim == 1
+        and topk_length.shape[0] == q.shape[0]
+        and topk_length.dtype == indices.dtype == torch.int32
+        and q.device == kv.device == indices.device == topk_length.device
+        and all(t.is_contiguous() for t in (q, kv, indices, topk_length))
+    ):
+        return _validated_prefill.forward(q, kv, indices, topk_length, sm_scale)
     results = flash_mla_cuda.sparse_prefill_fwd(
         q, kv, indices, sm_scale, d_v, attn_sink, topk_length
     )

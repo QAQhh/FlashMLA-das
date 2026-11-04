@@ -255,6 +255,27 @@ ext_modules.append(
     )
 )
 
+
+ext_modules.append(
+    CUDAExtension(
+        name="flash_mla._validated_prefill",
+        sources=["csrc/gfx93/prefill/sparse/validated_prefill.cu"],
+        extra_compile_args={
+            "cxx": cxx_args + get_features_args(),
+            "nvcc": ["-O3", "-std=c++20", "-DNDEBUG",
+                     "-DHIP_ENABLE_WARP_SYNC_BUILTINS", "-ffast-math",
+                     "-ftemplate-backtrace-limit=0", "-w",
+                     "--offload-arch=gfx936"] + get_features_args() + aicc_flags,
+        },
+        include_dirs=[
+            Path(this_dir) / "csrc",
+            Path(this_dir) / "csrc" / "kerutils" / "include",
+            Path(this_dir) / "csrc" / "gfx93",
+            hytlass_dir / "include",
+        ],
+    )
+)
+
 def _find_rocm_home() -> Optional[str]:
     rocm_home = os.environ.get('ROCM_HOME') or os.environ.get('ROCM_PATH')
     if rocm_home is None:

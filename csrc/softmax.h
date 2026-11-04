@@ -636,6 +636,12 @@ struct Softmax {
                     //     printf("threadIdx.x  %.2f,  scores_scale = %.4f\n",row_sum(mi), scores_scale );
                     // }
                 row_sum(mi) *= scores_scale;
+#if defined(SOFTMAX_PK_RESCALE)
+                for (int i = 0; i < 32; i++)
+                {
+                    acc_o[i] = acc_o[i] * scores_scale;
+                }
+#else
                 for (int i = 0; i < 32; i++)
                 {
                     acc_o[i].x *= scores_scale;
@@ -643,6 +649,7 @@ struct Softmax {
                     acc_o[i].z *= scores_scale;
                     acc_o[i].w *= scores_scale;
                 }
+#endif
             }
 
             // if (blockIdx.x == 2)

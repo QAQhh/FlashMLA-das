@@ -12,8 +12,8 @@ namespace gfx93::fwd {
 
 using namespace hute;
 
-template<int D_QK, bool HAVE_TOPK_LENGTH, bool IS_TOPK_2048, bool USE_ATTN_SINK, bool CACHE_INDICES_IN_LDS, bool SPLIT_KV, bool DECODE_C_LOAD>
-__device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_ATTN_SINK, CACHE_INDICES_IN_LDS, SPLIT_KV, DECODE_C_LOAD>::devfunc(const SparseAttnFwdParams &params) {
+template<int D_QK, bool HAVE_TOPK_LENGTH, bool IS_TOPK_2048, bool USE_ATTN_SINK, bool CACHE_INDICES_IN_LDS, bool SPLIT_KV, bool DECODE_C_LOAD, bool VALIDATED_FULL, bool REVERSE_ROWS>
+__device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_ATTN_SINK, CACHE_INDICES_IN_LDS, SPLIT_KV, DECODE_C_LOAD, VALIDATED_FULL, REVERSE_ROWS>::devfunc(const SparseAttnFwdParams &params) {
 
     const int tidx = threadIdx.x;
     static constexpr int kBlockM = B_H;
@@ -21,7 +21,7 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
     static constexpr int kHeadDim = D_QK;
     static constexpr int kHeadDimV = D_V;
     const int warp_idx = __builtin_amdgcn_readfirstlane(tidx / 64);
-    const int s_q_idx = blockIdx.y;
+    const int s_q_idx = REVERSE_ROWS ? (int)gridDim.y - 1 - (int)blockIdx.y : (int)blockIdx.y;
     const int bidh = blockIdx.x;
     const int lane_idx = tidx % 64;
     const int split_batch_idx = blockIdx.z;
@@ -133,7 +133,7 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
         if constexpr (HAVE_TOPK_LENGTH) {
             row_offset = offs < topk_length ? row_offset : params.s_kv;
         }
-        row_offset = (row_offset < 0 || row_offset >= params.s_kv) ? params.s_kv : row_offset;
+        if constexpr (!VALIDATED_FULL) row_offset = (row_offset < 0 || row_offset >= params.s_kv) ? params.s_kv : row_offset;
         return row_offset;
     };
     
@@ -441,6 +441,7 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
         #else
         #endif
         auto is_valid_token = [&](const int idx) -> bool {
+            if constexpr (VALIDATED_FULL) return true;
             const int n_idx = (lane_idx / 16) * 4 + (idx % 4) + (idx / 4) * 16;
             int offs = n_idx + block_idx * kBlockN;
             int t;
@@ -747,6 +748,7 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
         }
     };
     
+    static constexpr bool O_STAGED_ON = !SPLIT_KV && REVERSE_ROWS;
     {
         // store O and gLSE
         // auto rO = flash::convert_type<Element>(acc_o);
@@ -781,6 +783,7 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
                     *(__fp16x8_t*)(&gO(row, col)) = res.data_128;
 
                     #else
+                    if constexpr (!O_STAGED_ON) {
                     col = (lane_idx / 16) * 2 + ni * 32 ;
                     using result_type = hytlass::Array<Element, 2>;
                     for (int ei = 0; ei < 4; ei++)
@@ -796,9 +799,35 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
                         *(result_type*)(&gO(row, col)) = res;
                         col += 8;
                     }
+                    }
                     #endif
                     }
                 }
+            #if !defined(__gfx938__)
+                if constexpr (O_STAGED_ON) {
+                    char* stage = reinterpret_cast<char*>(smem) + warp_idx * 4352;
+                    const int sh = lane_idx % 16, sg = lane_idx / 16;
+                    #pragma unroll
+                    for (int qr = 0; qr < 4; qr++) {
+                        #pragma unroll
+                        for (int t = 0; t < 4; t++) {
+                            const int ni = qr * 4 + t;
+                            #pragma unroll
+                            for (int ei = 0; ei < 4; ei++) {
+                                const uint32_t lo = float2bf16(maybe_apply_attn_sink(acco_f32[ni * 2][ei]));
+                                const uint32_t hi = float2bf16(maybe_apply_attn_sink(acco_f32[ni * 2 + 1][ei]));
+                                *reinterpret_cast<uint32_t*>(stage + sh * 272 + (t * 32 + ei * 8 + sg * 2) * 2) = lo | (hi << 16);
+                            }
+                        }
+                        #pragma unroll
+                        for (int hi4 = 0; hi4 < 4; hi4++) {
+                            const int hh = hi4 * 4 + lane_idx / 16, piece = lane_idx % 16;
+                            const uint4 v = *reinterpret_cast<const uint4*>(stage + hh * 272 + piece * 16);
+                            *reinterpret_cast<uint4*>(&gO(warp_idx * 16 + hh, qr * 128 + piece * 8)) = v;
+                        }
+                    }
+                }
+            #endif
                 if (lane_idx / 16 == 0)
                 {
                     if constexpr (SPLIT_KV) {
@@ -1430,13 +1459,13 @@ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::run(const SparseAttnFwdParams &para
     KU_CHECK_KERNEL_LAUNCH();
 }
 
-template<int D_QK, bool HAVE_TOPK_LENGTH, bool IS_TOPK_2048, bool USE_ATTN_SINK, bool CACHE_INDICES_IN_LDS, bool SPLIT_KV, bool DECODE_C_LOAD>
-void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_ATTN_SINK, CACHE_INDICES_IN_LDS, SPLIT_KV, DECODE_C_LOAD>::run(const SparseAttnFwdParams &params) {
+template<int D_QK, bool HAVE_TOPK_LENGTH, bool IS_TOPK_2048, bool USE_ATTN_SINK, bool CACHE_INDICES_IN_LDS, bool SPLIT_KV, bool DECODE_C_LOAD, bool VALIDATED_FULL, bool REVERSE_ROWS>
+void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_ATTN_SINK, CACHE_INDICES_IN_LDS, SPLIT_KV, DECODE_C_LOAD, VALIDATED_FULL, REVERSE_ROWS>::run(const SparseAttnFwdParams &params) {
     KU_ASSERT(params.h_kv == 1);
     // KU_ASSERT(params.topk % (2*B_TOPK) == 0);   // To save some boundry checkings
     KU_ASSERT(params.topk > 0);
     // KU_ASSERT(params.h_q % B_H == 0);
-    auto kernel = &sparse_attn_fwd_kernel<KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_ATTN_SINK, CACHE_INDICES_IN_LDS, SPLIT_KV, DECODE_C_LOAD>>;
+    auto kernel = &sparse_attn_fwd_kernel<KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_ATTN_SINK, CACHE_INDICES_IN_LDS, SPLIT_KV, DECODE_C_LOAD, VALIDATED_FULL, REVERSE_ROWS>>;
     constexpr size_t smem_size = 16384 + 4096; // 做了lds复用
     dim3 grid((params.h_q + B_H - 1) / B_H, params.s_q,
               SPLIT_KV ? params.split_b * params.split_num_splits : (params.split_b > 0 ? params.split_b : 1));
