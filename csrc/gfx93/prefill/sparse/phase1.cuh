@@ -13,8 +13,11 @@ namespace gfx93::fwd {
 using namespace hute;
 
 template<int D_QK, bool HAVE_TOPK_LENGTH, bool IS_TOPK_2048, bool USE_ATTN_SINK, bool CACHE_INDICES_IN_LDS, bool SPLIT_KV, bool DECODE_C_LOAD, bool VALIDATED_FULL, bool REVERSE_ROWS>
+template<bool Cache1152, bool Normalize1152, bool TileMask1152>
 __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_ATTN_SINK, CACHE_INDICES_IN_LDS, SPLIT_KV, DECODE_C_LOAD, VALIDATED_FULL, REVERSE_ROWS>::devfunc(const SparseAttnFwdParams &params) {
 
+    bool all_valid = false;
+    int* tile_flags = nullptr;
     const int tidx = threadIdx.x;
     static constexpr int kBlockM = B_H;
     static constexpr int kBlockN = B_TOPK;
@@ -75,7 +78,7 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
     const int topk_length = SPLIT_KV ? max(0, min(global_topk_length, split_begin + params.split_partition_size) - split_begin) : global_topk_length;
     const int static_topk = SPLIT_KV ? max(0, min(params.topk, split_begin + params.split_partition_size) - split_begin) : params.topk;
     const int num_topk_blocks = HAVE_TOPK_LENGTH ? ku::ceil_div(topk_length, (int)B_TOPK) :
-                                (IS_TOPK_2048 ? 2048 / B_TOPK : ku::ceil_div(static_topk, (int)B_TOPK));
+                                (IS_TOPK_2048 ? 2048 / B_TOPK : (Normalize1152 ? 1152 / B_TOPK : ku::ceil_div(static_topk, (int)B_TOPK)));
     // TiledMMA tiled_mma = TiledMma{}; 
     // auto thr_mma = tiled_mma.get_thread_slice(tidx);
     flash::Softmax<1> softmax;
@@ -112,7 +115,7 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
         // int row_offset = row + warp_idx * 16 + block_idx * kBlockN;
         
         if constexpr (IS_TOPK_2048 || CACHE_INDICES_IN_LDS) {
-            row_offset = sIndices[row_offset % 1024];
+            row_offset = sIndices[Cache1152 ? row_offset : row_offset % 1024];
         } else {
             row_offset = gIndices[row_offset];
         }
@@ -126,14 +129,14 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
         int row_offset = offs;
         // int col_offset = col * 8 + warp_idx * 32;
         if constexpr (IS_TOPK_2048 || CACHE_INDICES_IN_LDS) {
-            row_offset = sIndices[row_offset % 1024];
+            row_offset = sIndices[Cache1152 ? row_offset : row_offset % 1024];
         } else {
             row_offset = gIndices[row_offset];
         }
         if constexpr (HAVE_TOPK_LENGTH) {
             row_offset = offs < topk_length ? row_offset : params.s_kv;
         }
-        if constexpr (!VALIDATED_FULL) row_offset = (row_offset < 0 || row_offset >= params.s_kv) ? params.s_kv : row_offset;
+        if constexpr (!VALIDATED_FULL && !Normalize1152) row_offset = (row_offset < 0 || row_offset >= params.s_kv) ? params.s_kv : row_offset;
         return row_offset;
     };
     
@@ -180,7 +183,29 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
         }
     };
     if constexpr (IS_TOPK_2048 || CACHE_INDICES_IN_LDS) {
-        buffer_load_lds_indices(0, IS_TOPK_2048 ? 1024 : static_topk);
+        if constexpr (TileMask1152) {
+            tile_flags = sIndices + 1152;
+            for (int i = tidx; i < 1152; i += NUM_THREADS) {
+                const int index = gIndices[i];
+                const bool valid = static_cast<unsigned>(index) < static_cast<unsigned>(params.s_kv);
+                sIndices[i] = valid ? index : params.s_kv;
+                const uint64_t mask = __ballot(valid);
+                if (lane_idx == 0) tile_flags[i / 64] = mask == 0 ? 0 : mask == UINT64_MAX ? 2 : 1;
+            }
+        } else if constexpr (Normalize1152) {
+            bool valid = true;
+            for (int i = tidx; i < 1152; i += NUM_THREADS) {
+                const int index = gIndices[i];
+                const bool in_bounds = static_cast<unsigned>(index) < static_cast<unsigned>(params.s_kv);
+                valid &= in_bounds;
+                sIndices[i] = in_bounds ? index : params.s_kv;
+            }
+            all_valid = __syncthreads_and(valid);
+        } else if constexpr (Cache1152) {
+            for (int i = tidx; i < static_topk; i += NUM_THREADS) sIndices[i] = gIndices[i];
+        } else {
+            buffer_load_lds_indices(0, IS_TOPK_2048 ? 1024 : static_topk);
+        }
         __builtin_amdgcn_sched_barrier(0);
         asm volatile("s_waitcnt vmcnt(0) \n\t s_barrier\n\t");
         __builtin_amdgcn_sched_barrier(0);
@@ -379,7 +404,7 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
         //     row_offset = -1;
         // }
 
-        row_offset = row_offset == -1 ? params.s_kv : row_offset;
+        if constexpr (!Normalize1152) row_offset = row_offset == -1 ? params.s_kv : row_offset;
         #if 1
         #define LOAD_K_AND_QK_GEMM(k)     \
         { \
@@ -446,23 +471,25 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
             int offs = n_idx + block_idx * kBlockN;
             int t;
             if constexpr (IS_TOPK_2048 || CACHE_INDICES_IN_LDS) {
-                t = sIndices[offs % 1024];
+                t = sIndices[Cache1152 ? offs : offs % 1024];
             } else {
                 t = gIndices[offs];
             }
-            bool is_cur_token_valid = t >= 0 && t < params.s_kv;
+            bool is_cur_token_valid = Normalize1152 ? t != params.s_kv : (t >= 0 && t < params.s_kv);
             if constexpr (HAVE_TOPK_LENGTH) {
                 is_cur_token_valid = is_cur_token_valid && (offs < topk_length);
             }
             return is_cur_token_valid;
         };
 
-        for (int i = 0; i < 16; ++i) {
-            #if defined(__gfx938__)
-            if (!is_valid_token(i)) accs_f32[i/4][i%4] = -INFINITY;
-            #else
-            if (!is_valid_token(i)) accs_f32[i%4][i/4] = -INFINITY;
-            #endif
+        if (!Normalize1152 || (TileMask1152 ? tile_flags[block_idx] != 2 : !all_valid)) {
+            for (int i = 0; i < 16; ++i) {
+                #if defined(__gfx938__)
+                if (!is_valid_token(i)) accs_f32[i/4][i%4] = -INFINITY;
+                #else
+                if (!is_valid_token(i)) accs_f32[i%4][i/4] = -INFINITY;
+                #endif
+            }
         }
         // Tensor acc_s = partition_fragment_C(tiled_mma, Shape<Int<kBlockM>, Int<kBlockN>>{}); 
         // Tensor scores = make_tensor(acc_s.data(), flash::convert_layout_acc_rowcol(acc_s.layout()));
@@ -675,7 +702,7 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
         const int first_window_end = min(num_topk_blocks, first_index_window_blocks);
         for (int block_idx = 1; block_idx < first_window_end; block_idx ++)
         {
-            process_one_block(block_idx, IsOtherBlock{});
+            if (!TileMask1152 || tile_flags[block_idx] != 0) process_one_block(block_idx, IsOtherBlock{});
         }
         if (num_topk_blocks > first_index_window_blocks)
         {
@@ -685,7 +712,7 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
             __builtin_amdgcn_sched_barrier(0);
             for (int block_idx = first_index_window_blocks; block_idx < num_topk_blocks; block_idx ++)
             {
-                process_one_block(block_idx, IsOtherBlock{});
+                if (!TileMask1152 || tile_flags[block_idx] != 0) process_one_block(block_idx, IsOtherBlock{});
             }
         }
     }
@@ -695,7 +722,7 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
             process_one_block(0, IsFirstBlock{});
         for (int block_idx = 1; block_idx < num_topk_blocks; block_idx ++)
         {
-            process_one_block(block_idx, IsOtherBlock{});
+            if (!TileMask1152 || tile_flags[block_idx] != 0) process_one_block(block_idx, IsOtherBlock{});
         }
     }
 

@@ -148,6 +148,7 @@ static constexpr int kBlockN = B_TOPK;
 static constexpr int kHeadDim = D_QK;
 static constexpr int kHeadDimV = D_V;
 
+template<bool Cache1152 = false, bool Normalize1152 = false, bool TileMask1152 = false>
 static __device__ __forceinline__ void
 devfunc(const SparseAttnFwdParams &params);
 

@@ -248,6 +248,12 @@ if __name__ == '__main__':
         ]
     ]
 
+    corner_cases.extend(
+        TestParam(s_q, 4096, 1152, h_q=64, is_all_indices_invalid=empty,
+                  num_runs=0, have_attn_sink=True, have_topk_length=False, d_qk=512)
+        for s_q in (1, 2, 4) for empty in (False, True)
+    )
+
     performance_case_templates = [
         # V3.2
         (576, 128, 2048, [8192, 16384, 65536, 98304, 131072]),
