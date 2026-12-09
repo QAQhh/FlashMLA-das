@@ -59,3 +59,31 @@ std::vector<torch::Tensor> run(torch::Tensor q, torch::Tensor kv, torch::Tensor 
 }
 }
 PYBIND11_MODULE(TORCH_EXTENSION_NAME,m){m.def("forward",&run);}
+
+namespace gfx93::fwd {
+template <bool Mask, bool CLoad, bool Reverse>
+struct SparsePacked1152Block {
+    using Core = KernelTemplate_B_H_64<512, false, false, true, true, false, CLoad, false, Reverse>;
+    static constexpr int NUM_THREADS = Core::NUM_THREADS;
+    static __device__ __forceinline__ void devfunc(const SparseAttnFwdParams& p) {
+        Core::template devfunc<true, true, Mask>(p);
+    }
+};
+
+template <bool Mask, bool CLoad, bool Reverse>
+static void run_sparse_packed_1152(const SparseAttnFwdParams& p) {
+    using S = SparsePacked1152Block<Mask, CLoad, Reverse>;
+    constexpr int bytes = 16384 + (1152 + (Mask ? 18 : 0)) * 4;
+    hipLaunchKernelGGL((sparse_attn_fwd_kernel<S>), dim3(1, p.s_q), dim3(256), bytes, p.stream, p);
+}
+
+extern "C" __attribute__((visibility("default"))) int flash_mla_sparse_prefill_1152(
+    const SparseAttnFwdParams* p, int mode) {
+    if (!p || p->h_q != 64 || p->h_kv != 1 || p->topk != 1152 || !p->attn_sink || p->topk_length) {
+        return 1;
+    }
+    if (mode != 2) return 1;
+    run_sparse_packed_1152<false, false, true>(*p);
+    return static_cast<int>(hipGetLastError());
+}
+}  // namespace gfx93::fwd
