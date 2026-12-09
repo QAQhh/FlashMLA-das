@@ -27,15 +27,28 @@ struct PrefillTileMask1152 : KernelTemplate_B_H_64<512, false, false, true, true
     }
 };
 
-void run_fwd_phase1_prefill_1152(const SparseAttnFwdParams& params) {
-    if (params.s_q == 4096 && params.s_kv == 65919) {
-        constexpr size_t shared_bytes = 16384 + (1152 + 18) * sizeof(int);
-        sparse_attn_fwd_kernel<PrefillTileMask1152><<<dim3(1, params.s_q), PrefillTileMask1152::NUM_THREADS, shared_bytes, params.stream>>>(params);
-        KU_CHECK_KERNEL_LAUNCH();
-        return;
+template<int StaticTopK>
+struct PrefillTileMaskStatic : KernelTemplate_B_H_64<512, false, false, true, true> {
+    static __device__ __forceinline__ void devfunc(const SparseAttnFwdParams& params) {
+        KernelTemplate_B_H_64<512, false, false, true, true>::devfunc<true, true, true, StaticTopK>(params);
     }
-    constexpr size_t shared_bytes = 16384 + 1152 * sizeof(int);
-    sparse_attn_fwd_kernel<PrefillIndices1152><<<dim3(1, params.s_q), PrefillIndices1152::NUM_THREADS, shared_bytes, params.stream>>>(params);
+};
+
+void run_fwd_phase1_prefill_640(const SparseAttnFwdParams& params) {
+    constexpr size_t shared_bytes = 16384 + (640 + 10) * sizeof(int);
+    sparse_attn_fwd_kernel<PrefillTileMaskStatic<640>><<<dim3(1, params.s_q), PrefillTileMaskStatic<640>::NUM_THREADS, shared_bytes, params.stream>>>(params);
+    KU_CHECK_KERNEL_LAUNCH();
+}
+
+void run_fwd_phase1_prefill_1152(const SparseAttnFwdParams& params) {
+    constexpr size_t shared_bytes = 16384 + (1152 + 18) * sizeof(int);
+    sparse_attn_fwd_kernel<PrefillTileMask1152><<<dim3(1, params.s_q), PrefillTileMask1152::NUM_THREADS, shared_bytes, params.stream>>>(params);
+    KU_CHECK_KERNEL_LAUNCH();
+}
+
+void run_fwd_phase1_prefill_2176(const SparseAttnFwdParams& params) {
+    constexpr size_t shared_bytes = 16384 + (2176 + 34) * sizeof(int);
+    sparse_attn_fwd_kernel<PrefillTileMaskStatic<2176>><<<dim3(1, params.s_q), PrefillTileMaskStatic<2176>::NUM_THREADS, shared_bytes, params.stream>>>(params);
     KU_CHECK_KERNEL_LAUNCH();
 }
 

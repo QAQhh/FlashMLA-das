@@ -13,7 +13,7 @@ namespace gfx93::fwd {
 using namespace hute;
 
 template<int D_QK, bool HAVE_TOPK_LENGTH, bool IS_TOPK_2048, bool USE_ATTN_SINK, bool CACHE_INDICES_IN_LDS, bool SPLIT_KV, bool DECODE_C_LOAD, bool VALIDATED_FULL, bool REVERSE_ROWS>
-template<bool Cache1152, bool Normalize1152, bool TileMask1152>
+template<bool Cache1152, bool Normalize1152, bool TileMask1152, int StaticTopK>
 __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_ATTN_SINK, CACHE_INDICES_IN_LDS, SPLIT_KV, DECODE_C_LOAD, VALIDATED_FULL, REVERSE_ROWS>::devfunc(const SparseAttnFwdParams &params) {
 
     bool all_valid = false;
@@ -78,7 +78,7 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
     const int topk_length = SPLIT_KV ? max(0, min(global_topk_length, split_begin + params.split_partition_size) - split_begin) : global_topk_length;
     const int static_topk = SPLIT_KV ? max(0, min(params.topk, split_begin + params.split_partition_size) - split_begin) : params.topk;
     const int num_topk_blocks = HAVE_TOPK_LENGTH ? ku::ceil_div(topk_length, (int)B_TOPK) :
-                                (IS_TOPK_2048 ? 2048 / B_TOPK : (Normalize1152 ? 1152 / B_TOPK : ku::ceil_div(static_topk, (int)B_TOPK)));
+                                (IS_TOPK_2048 ? 2048 / B_TOPK : (Normalize1152 ? StaticTopK / B_TOPK : ku::ceil_div(static_topk, (int)B_TOPK)));
     // TiledMMA tiled_mma = TiledMma{}; 
     // auto thr_mma = tiled_mma.get_thread_slice(tidx);
     flash::Softmax<1> softmax;
@@ -184,8 +184,8 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
     };
     if constexpr (IS_TOPK_2048 || CACHE_INDICES_IN_LDS) {
         if constexpr (TileMask1152) {
-            tile_flags = sIndices + 1152;
-            for (int i = tidx; i < 1152; i += NUM_THREADS) {
+            tile_flags = sIndices + StaticTopK;
+            for (int i = tidx; i < StaticTopK; i += NUM_THREADS) {
                 const int index = gIndices[i];
                 const bool valid = static_cast<unsigned>(index) < static_cast<unsigned>(params.s_kv);
                 sIndices[i] = valid ? index : params.s_kv;
@@ -194,7 +194,7 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
             }
         } else if constexpr (Normalize1152) {
             bool valid = true;
-            for (int i = tidx; i < 1152; i += NUM_THREADS) {
+            for (int i = tidx; i < StaticTopK; i += NUM_THREADS) {
                 const int index = gIndices[i];
                 const bool in_bounds = static_cast<unsigned>(index) < static_cast<unsigned>(params.s_kv);
                 valid &= in_bounds;

@@ -177,16 +177,24 @@ static std::vector<at::Tensor> sparse_attn_prefill_interface(
         false
     };
 
-    if (arch.is_gfx936() && (s_q == 512 || s_q == 4096) && h_q == 64 && h_kv == 1 &&
-        d_qk == 512 && d_v == 512 && topk == 1152 && attn_sink.has_value() && !topk_length.has_value()) {
-        gfx93::fwd::run_fwd_phase1_prefill_1152(params);
-        return {out, max_logits, lse};
-    }
-
-    if (arch.is_gfx936() && s_q >= 1 && s_q <= 4 && h_q == 64 && h_kv == 1 &&
-        d_qk == 512 && d_v == 512 && topk == 1152 && attn_sink.has_value() && !topk_length.has_value()) {
-        gfx93::fwd::run_fwd_phase1_cached_1152(params);
-        return {out, max_logits, lse};
+    if (arch.is_gfx936() && h_q == 64 && h_kv == 1 &&
+        d_qk == 512 && d_v == 512 && attn_sink.has_value() && !topk_length.has_value()) {
+        if (topk == 640) {
+            gfx93::fwd::run_fwd_phase1_prefill_640(params);
+            return {out, max_logits, lse};
+        }
+        if (topk == 1152) {
+            if (s_q >= 1 && s_q <= 4) {
+                gfx93::fwd::run_fwd_phase1_cached_1152(params);
+            } else {
+                gfx93::fwd::run_fwd_phase1_prefill_1152(params);
+            }
+            return {out, max_logits, lse};
+        }
+        if (topk == 2176) {
+            gfx93::fwd::run_fwd_phase1_prefill_2176(params);
+            return {out, max_logits, lse};
+        }
     }
 
     const bool disable_small_d576_splitkv = std::getenv("FLASH_MLA_DISABLE_PREFILL_SPLITKV_SMALL") != nullptr;
