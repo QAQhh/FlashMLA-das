@@ -1,5 +1,7 @@
 #include "../phase1.h"
+#define SOFTMAX_PK_RESCALE 1
 #include "../phase1.cuh"
+#undef SOFTMAX_PK_RESCALE
 
 namespace gfx93::fwd {
 
@@ -28,9 +30,9 @@ struct PrefillTileMask1152 : KernelTemplate_B_H_64<512, false, false, true, true
 };
 
 template<int StaticTopK>
-struct PrefillTileMaskStatic : KernelTemplate_B_H_64<512, false, false, true, true> {
+struct PrefillTileMaskStatic : KernelTemplate_B_H_64<512, false, false, true, true, false, false, false, true> {
     static __device__ __forceinline__ void devfunc(const SparseAttnFwdParams& params) {
-        KernelTemplate_B_H_64<512, false, false, true, true>::devfunc<true, true, true, StaticTopK>(params);
+        KernelTemplate_B_H_64<512, false, false, true, true, false, false, false, true>::devfunc<true, true, true, StaticTopK>(params);
     }
 };
 
