@@ -13,7 +13,7 @@ namespace gfx93::fwd {
 using namespace hute;
 
 template<int D_QK, bool HAVE_TOPK_LENGTH, bool IS_TOPK_2048, bool USE_ATTN_SINK, bool CACHE_INDICES_IN_LDS, bool SPLIT_KV, bool DECODE_C_LOAD, bool VALIDATED_FULL, bool REVERSE_ROWS>
-template<bool Cache1152, bool Normalize1152, bool TileMask1152, int StaticTopK>
+template<bool Cache1152, bool Normalize1152, bool TileMask1152, int StaticTopK, bool VectorMask640>
 __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_ATTN_SINK, CACHE_INDICES_IN_LDS, SPLIT_KV, DECODE_C_LOAD, VALIDATED_FULL, REVERSE_ROWS>::devfunc(const SparseAttnFwdParams &params) {
 
     bool all_valid = false;
@@ -482,7 +482,29 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
             return is_cur_token_valid;
         };
 
-        if (!Normalize1152 || (TileMask1152 ? tile_flags[block_idx] != 2 : !all_valid)) {
+        if constexpr (VectorMask640) {
+            static_assert(StaticTopK == 640 && CACHE_INDICES_IN_LDS && !HAVE_TOPK_LENGTH &&
+                          !SPLIT_KV && !VALIDATED_FULL && !Normalize1152 && !TileMask1152);
+            // All ten tiles fit in the first LDS window. Group the scalar mask
+            // offsets by i / 4, preserving the score order and invalid sentinels.
+            using Int4 = int __attribute__((ext_vector_type(4)));
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int base = block_idx * kBlockN + j * 16 + (lane_idx / 16) * 4;
+                Int4 ids;
+                __builtin_memcpy(&ids, sIndices + base, sizeof(ids));
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    if (static_cast<unsigned>(ids[k]) >= static_cast<unsigned>(params.s_kv)) {
+                        #if defined(__gfx938__)
+                        accs_f32[j][k] = -INFINITY;
+                        #else
+                        accs_f32[k][j] = -INFINITY;
+                        #endif
+                    }
+                }
+            }
+        } else if (!Normalize1152 || (TileMask1152 ? tile_flags[block_idx] != 2 : !all_valid)) {
             for (int i = 0; i < 16; ++i) {
                 #if defined(__gfx938__)
                 if (!is_valid_token(i)) accs_f32[i/4][i%4] = -INFINITY;

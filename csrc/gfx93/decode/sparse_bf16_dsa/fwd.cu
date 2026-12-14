@@ -201,6 +201,18 @@ static std::optional<int> force_num_splits_for_tuning() {
     return value;
 }
 
+// Called only for gfx936 BF16 decode with one split, no lengths and no C-load.
+static bool use_vector_mask_640(const SparseAttnFwdParams& params) {
+    const int64_t rows = static_cast<int64_t>(params.split_b) * params.s_q;
+    if (params.topk != 640 || !params.attn_sink || params.h_q != 64 ||
+        params.stride_q_h_q != 512 || params.stride_kv_s_kv != 512 ||
+        rows < 35 || rows > 80 || rows % 5 != 0) {
+        return false;
+    }
+    const char* enable = std::getenv("FLASH_MLA_X3_MASK_R10");
+    return enable && std::strcmp(enable, "1") == 0;
+}
+
 static void check_optional_extra(
     const std::optional<at::Tensor>& extra_kv,
     const std::optional<at::Tensor>& extra_indices,
@@ -374,6 +386,8 @@ run_gfx936_prefill_kernel_decode(
         } else {
             if (decode_use_c_load) {
                 gfx93::fwd::run_fwd_phase1_c_load_kernel<512, false>(fwd_params);
+            } else if (use_vector_mask_640(fwd_params)) {
+                gfx93::fwd::run_fwd_phase1_decode_vector_mask_640(fwd_params);
             } else {
                 gfx93::fwd::run_fwd_phase1_kernel<512, false>(fwd_params);
             }
