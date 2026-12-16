@@ -5,6 +5,19 @@
 
 namespace gfx93::fwd {
 
+struct DecodeVectorMask640 : KernelTemplate_B_H_64<512, false, false, true, true> {
+    static __device__ __forceinline__ void devfunc(const SparseAttnFwdParams& params) {
+        KernelTemplate_B_H_64<512, false, false, true, true>::devfunc<false, false, false, 640, true>(params);
+    }
+};
+
+void run_fwd_phase1_decode_vector_mask_640(const SparseAttnFwdParams& params) {
+    constexpr size_t shared_bytes = 16384 + 4096;
+    sparse_attn_fwd_kernel<DecodeVectorMask640><<<dim3(1, params.s_q, params.split_b),
+        DecodeVectorMask640::NUM_THREADS, shared_bytes, params.stream>>>(params);
+    KU_CHECK_KERNEL_LAUNCH();
+}
+
 struct CachedIndices1152 : KernelTemplate_B_H_64<512, false, false, true, true> {
     static __device__ __forceinline__ void devfunc(const SparseAttnFwdParams& params) {
         KernelTemplate_B_H_64<512, false, false, true, true>::devfunc<true>(params);
